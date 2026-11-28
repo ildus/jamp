@@ -287,8 +287,19 @@ class Vars:
         self.scope[name] = value
 
     def get(self, name: str, on_target=None):
-        if not isinstance(name, str):
+        if type(name) is not str:
             raise TypeError(f"vars_get: expected str value for key name: got {name}")
+
+        if on_target is None and not self.current_context:
+            res = self.scope.get(name)
+            if res is None:
+                for level in reversed(self.scopes):
+                    if name in level:
+                        res = level.get(name)
+                        break
+            if res is None and check_vms():
+                res = self.check_vms_symbol(name)
+            return res if res else []
 
         if on_target:
             self.current_context.append(on_target.vars)
@@ -312,7 +323,7 @@ class Vars:
                         res = level.get(name)
                         break
 
-        if res is None:
+        if res is None and check_vms():
             val = self.check_vms_symbol(name)
             if val is not None:
                 return val
@@ -861,6 +872,8 @@ class UpdatingAction:
 
         for src in chunks:
             assert lines is not None
+            params = self.bound_params(src)
+            target_cnt = len(self.targets)
             for line in lines.split("\n"):
                 line = line.strip()
                 if not line:
@@ -870,9 +883,9 @@ class UpdatingAction:
 
                 line = var_string(
                     line,
-                    self.bound_params(src),
+                    params,
                     state.vars,
-                    len(self.targets),
+                    target_cnt,
                     alone=alone,
                 )
                 line = line.replace("$", "$$")
@@ -901,14 +914,14 @@ class UpdatingAction:
 
             start_new_command = False
 
-            # watch for open quotes
-            for c in line:
-                if c in ["'", '"', "`"]:
-                    if quotes and quotes[-1] == c:
-                        quotes.pop()
-                    else:
-                        # a new quote started
-                        quotes.append(c)
+            # A line with no quote characters cannot open or close one.
+            if quotes or "'" in line or '"' in line or "`" in line:
+                for c in line:
+                    if c in ("'", '"', "`"):
+                        if quotes and quotes[-1] == c:
+                            quotes.pop()
+                        else:
+                            quotes.append(c)
 
             if line.endswith("\\"):
                 concat += line[:-1]

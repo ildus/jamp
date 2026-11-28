@@ -1,6 +1,7 @@
 import itertools
 import re
 from dataclasses import dataclass
+from functools import cache
 
 from jamp.classes import Exec, State, Vars
 from jamp.jam_syntax import Arg, Node
@@ -97,6 +98,57 @@ def _read_var_body(var: str, i: int) -> tuple[str, int]:
     return "".join(parts), i
 
 
+_NOT_PLAIN = object()
+
+
+def _plain_expansion(var: str, lol, state_vars):
+    """Expand a string that contains one plain `$(name)`.
+
+    Returns `_NOT_PLAIN` when the string has a modifier, a subscript, or more
+    than one variable. `$(<)` / `$(>)` of length 4 are handled by the caller.
+    """
+
+    start = var.find("$(")
+    if start < 0:
+        return _NOT_PLAIN
+    end = var.find(")", start + 2)
+    if end < 0 or "$(" in var[end + 1 :]:
+        return _NOT_PLAIN
+    name = var[start + 2 : end]
+    if (
+        not name
+        or ":" in name
+        or "[" in name
+        or "]" in name
+        or "(" in name
+    ):
+        return _NOT_PLAIN
+    if not (name.isidentifier() or name.isdigit() or name in ("<", ">")):
+        return _NOT_PLAIN
+
+    if name == "<":
+        value = lol_get(lol, 0)
+    elif name == ">":
+        value = lol_get(lol, 1)
+    elif len(name) == 1 and "1" <= name <= "9":
+        value = lol_get(lol, int(name) - 1)
+    elif state_vars is None:
+        return _NOT_PLAIN
+    else:
+        value = state_vars.get(name)
+
+    if not value:
+        return []
+    if not isinstance(value, list):
+        value = [value]
+
+    prefix = var[:start]
+    suffix = var[end + 1 :]
+    if not prefix and not suffix:
+        return list(value)
+    return [prefix + item + suffix for item in value]
+
+
 def var_expand(
     var: str, lol: list | None, state_vars: Vars | dict, keep_max=True
 ):
@@ -118,6 +170,10 @@ def var_expand(
             return lol_get(lol, 0)
         if (var[2] == "2") or (var[2] == ">"):
             return lol_get(lol, 1)
+
+    plain = _plain_expansion(var, lol, state_vars)
+    if plain is not _NOT_PLAIN:
+        return plain
 
     i = var.find("$(")
     if i == -1:
@@ -212,21 +268,21 @@ def var_expand(
 
             vals_out.append(val)
 
+    if not vals_out:
+        return []
+    if not has_remainder:
+        if not prefix:
+            return vals_out
+        return [prefix + val for val in vals_out]
+
     out = []
     product_args = []
-
     if prefix:
         product_args.append([prefix])
-
     product_args.append(vals_out)
-
-    if has_remainder:
-        product_args.append(remainder)
-
-    if product_args:
-        for product in itertools.product(*product_args):
-            out.append("".join(product))
-
+    product_args.append(remainder)
+    for product in itertools.product(*product_args):
+        out.append("".join(product))
     return out
 
 
@@ -272,6 +328,7 @@ class Edits:
 #   omit component xxx
 #
 # var_edit_file() below and path_build() obligingly follow this convention.
+@cache
 def var_edit_parse(colon_part: str):
     edits = Edits(f=Pathname())
 
@@ -388,24 +445,28 @@ def var_edit_quote(string):
 def var_string(
     var: str, lol: list, state_vars: Vars | dict, targets_cnt: int, alone=False
 ):
-    res = ""
-
+    parts: list[str] = []
     i = 0
-    while i < len(var):
-        while i < len(var) and var[i].isspace():
-            res += var[i]
+    n = len(var)
+    while i < n:
+        begin = i
+        while i < n and var[i].isspace():
             i += 1
+        if i > begin:
+            parts.append(var[begin:i])
+        if i >= n:
+            break
 
         begin = i
         dollar_found = False
-        while i < len(var) and not var[i].isspace():
-            if var[i] == "$" and i < len(var) - 1 and var[i + 1] == "(":
+        while i < n and not var[i].isspace():
+            if var[i] == "$" and i + 1 < n and var[i + 1] == "(":
                 dollar_found = True
             i += 1
 
         text = var[begin:i]
         if not dollar_found:
-            res += text
+            parts.append(text)
             continue
 
         if alone and targets_cnt == 1 and "$(<)" in text:
@@ -413,13 +474,13 @@ def var_string(
             text = text.replace("$(<)", "<NINJA_SIGIL>out")
 
         if alone and text == "$(<)":
-            res += "<NINJA_SIGIL>out"
+            parts.append("<NINJA_SIGIL>out")
         elif alone and text == "$(>)":
-            res += "<NINJA_SIGIL>in <NINJA_SIGIL>n"
+            parts.append("<NINJA_SIGIL>in <NINJA_SIGIL>n")
         else:
-            res += " ".join(var_expand(text, lol, state_vars, keep_max=False))
+            parts.append(" ".join(var_expand(text, lol, state_vars, keep_max=False)))
 
-    return res
+    return "".join(parts)
 
 
 def _expand(state: State, arg: Arg | tuple | str, skip_empty: bool) -> list:
@@ -429,6 +490,8 @@ def _expand(state: State, arg: Arg | tuple | str, skip_empty: bool) -> list:
     if arg == "":
         return [""]
     if isinstance(arg, str):
+        if "$(" not in arg:
+            return [arg]
         return var_expand(arg, state.params, state.vars)
     if isinstance(arg, Exec):
         from jamp.executors import Result
