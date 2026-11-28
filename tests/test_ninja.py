@@ -118,6 +118,40 @@ def test_circular_inc():
         assert not os.path.exists("app")
 
 
+def test_header_rule_cache_replay():
+    """A warm header cache must rebuild the same graph as running HdrRule."""
+
+    import jamp.headers as headers
+    from jamp.build import main_app, parse_args
+
+    def reset_cache():
+        headers.headers_cache = None
+        headers.headers_cache_loaded = None
+
+    d = "tests/test_math_example"
+    with rel(d):
+        cache = "jamp_saved_headers.cache"
+        if os.path.exists(cache):
+            os.remove(cache)
+        reset_cache()
+        args = parse_args(skip_args=True)
+        args.no_headers_cache = True
+        main_app(args)
+        fresh = open("build.ninja").read()
+
+        reset_cache()
+        main_app(parse_args(skip_args=True))
+        populated = open("build.ninja").read()
+
+        reset_cache()
+        main_app(parse_args(skip_args=True))
+        replayed = open("build.ninja").read()
+
+        assert "common.h" in replayed
+        assert populated == fresh
+        assert replayed == fresh
+
+
 def test_jam_compat():
     try:
         sp.check_output(["jam", "-v"])

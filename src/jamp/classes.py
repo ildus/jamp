@@ -78,6 +78,12 @@ class State:
         # Header-name macros registered by the HdrMacro builtin.
         self.header_macros = {}
 
+        # While HdrRule runs, builtins append their graph edits here so the
+        # next jamp can replay them instead of interpreting the rule again.
+        self.header_record = None
+        # Identical on-target values share one list so the header cache stays small.
+        self.header_intern = {}
+
         # skipped from scanning headers, just a cache
         self.scan_skipped = set()
 

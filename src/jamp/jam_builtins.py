@@ -144,6 +144,15 @@ class Builtins:
         if targets == sources:
             return
 
+        record = state.header_record
+        if record is not None:
+            kind = "inc" if includes else "dep"
+            last = record[-1] if record else None
+            if last is not None and last[0] == kind and last[1] == targets:
+                last[2].extend(sources)
+            else:
+                record.append([kind, list(targets), list(sources)])
+
         for target_name in targets:
             target = Target.bind(state, target_name)
 
@@ -210,9 +219,12 @@ class Builtins:
 
     def nocare(self, state: State, targets: list):
         targets = expand(state, targets)
+        record = state.header_record
         for target_name in targets:
             target = Target.bind(state, target_name)
             target.nocare = True
+            if record is not None:
+                record.append(("nocare", target_name))
 
     def noupdate(self, state: State, targets: list):
         targets = expand(state, targets)

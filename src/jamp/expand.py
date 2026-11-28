@@ -9,6 +9,7 @@ from jamp.paths import Pathname
 MAGIC_COLON = "\x01"
 MAGIC_LEFT = "\x02"
 MAGIC_RIGHT = "\x03"
+_VAR_MAGIC = {":": MAGIC_COLON, "[": MAGIC_LEFT, "]": MAGIC_RIGHT}
 
 
 def lol_get(lol: list, idx: int):
@@ -51,6 +52,51 @@ def validate_lol(var):
         )
 
 
+def _read_var_body(var: str, i: int) -> tuple[str, int]:
+    """Read the inside of `$(...)` starting at the first body character.
+
+    `:` `[` `]` are swapped for the magic markers the editor looks for.
+    Nested parentheses are kept. Returns the body and the index just past
+    the closing `)`.
+    """
+
+    end = var.find(")", i)
+    if end != -1 and var.find("(", i, end) == -1:
+        inside = var[i:end]
+        if ":" in inside or "[" in inside or "]" in inside:
+            inside = (
+                inside.replace(":", MAGIC_COLON)
+                .replace("[", MAGIC_LEFT)
+                .replace("]", MAGIC_RIGHT)
+            )
+        return inside, end + 1
+
+    depth = 1
+    parts: list[str] = []
+    chunk = i
+    n = len(var)
+    while i < n and depth:
+        ch = var[i]
+        if ch == "(":
+            depth += 1
+            i += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                parts.append(var[chunk:i])
+                return "".join(parts), i + 1
+            i += 1
+        elif ch in _VAR_MAGIC:
+            parts.append(var[chunk:i])
+            parts.append(_VAR_MAGIC[ch])
+            i += 1
+            chunk = i
+        else:
+            i += 1
+    parts.append(var[chunk:i])
+    return "".join(parts), i
+
+
 def var_expand(
     var: str, lol: list | None, state_vars: Vars | dict, keep_max=True
 ):
@@ -78,28 +124,7 @@ def var_expand(
         return [var] if var else []
 
     prefix = var[:i]
-    depth = 1
-    i += 2  # skip $(
-    inside = ""
-
-    while i < len(var) and depth:
-        match var[i]:
-            case "(":
-                depth += 1
-                inside += var[i]
-            case ")":
-                depth -= 1
-                if depth != 0:
-                    inside += var[i]
-            case ":":
-                inside += MAGIC_COLON
-            case "[":
-                inside += MAGIC_LEFT
-            case "]":
-                inside += MAGIC_RIGHT
-            case _:
-                inside += var[i]
-        i += 1
+    inside, i = _read_var_body(var, i + 2)
 
     # Recursively expand variable name & rest of input
     variables = var_expand(inside, lol, state_vars) if inside else []
@@ -430,7 +455,8 @@ def _expand(state: State, arg: Arg | tuple | str, skip_empty: bool) -> list:
 def expand(state: State, arg: Arg | tuple | str, skip_empty=True):
     """Make list of strings from some type of an argument."""
     res = _expand(state, arg, skip_empty)
-    validate(res)
+    if type(res) is not list or (res and type(res[0]) is not str):
+        validate(res)
     return res
 
 

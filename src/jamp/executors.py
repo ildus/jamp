@@ -122,12 +122,44 @@ def exec_assign(
             state.vars.set(name, value)
 
 
+def _intern_header_value(state, value):
+    if not isinstance(value, list):
+        return value
+    key = tuple(value)
+    stored = state.header_intern.get(key)
+    if stored is None:
+        stored = list(key)
+        state.header_intern[key] = stored
+    return stored
+
+
+def apply_target_assignment(target_vars, varname, assign_type, value):
+    """Apply one `VAR on target` update. Shared with header-rule replay."""
+
+    if assign_type == "=":
+        target_vars[varname] = value
+    elif assign_type == "?=":
+        if varname not in target_vars:
+            target_vars[varname] = value
+    elif assign_type == "+=" and value:
+        # note: skip adding if the value is empty
+        if varname not in target_vars:
+            target_vars[varname] = value
+        else:
+            curval = flatten(target_vars[varname])
+            if curval:
+                target_vars[varname] = list(iter_var(curval)) + list(iter_var(value))
+            else:
+                target_vars[varname] = value
+
+
 @trace("assign on target")
 def exec_assign_on_target(
     state: State, name_arg: Arg, targets, assign_type: str, assign_list
 ):
     """Bind a variable to specific targets"""
     targets_var = expand(state, targets)
+    record = state.header_record
 
     for target_name in iter_var(targets_var):
         target = Target.bind(state, target_name)
@@ -137,23 +169,20 @@ def exec_assign_on_target(
         target_vars = target.vars
 
         for varname in names:
-            if assign_type == "=":
-                target_vars[varname] = value
-            elif assign_type == "?=":
-                if varname not in target_vars:
-                    target_vars[varname] = value
-            elif assign_type == "+=" and value:
-                # note: skip adding if the value is empty
-                if varname not in target_vars:
-                    target_vars[varname] = value
+            if record is not None:
+                stored = _intern_header_value(state, value)
+                last = record[-1] if record else None
+                if (
+                    last is not None
+                    and last[0] == "on"
+                    and last[2] == varname
+                    and last[3] == assign_type
+                    and last[4] is stored
+                ):
+                    last[1].append(target_name)
                 else:
-                    curval = flatten(target_vars[varname])
-                    if curval:
-                        target_vars[varname] = list(iter_var(curval)) + list(
-                            iter_var(value)
-                        )
-                    else:
-                        target_vars[varname] = value
+                    record.append(["on", [target_name], varname, assign_type, stored])
+            apply_target_assignment(target_vars, varname, assign_type, value)
 
 
 def exec_break(state: State, arg) -> int:

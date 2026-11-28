@@ -7,7 +7,7 @@ from functools import cache
 headers_cache = None
 headers_cache_loaded = None
 FN_CACHE = "jamp_saved_headers.cache"
-HEADERS_CACHE_VERSION = 3
+HEADERS_CACHE_VERSION = 5
 
 HEADER_MACRO_DEFINE_RE = re.compile(
     r'^[ \t]*#[ \t]*define[ \t]*([A-Za-z][A-Za-z0-9_]*)[ \t]*[<"]([^">]*)[">].*$'
@@ -73,22 +73,78 @@ def scan_header_macros(state, fn: str) -> None:
         return
 
 
-def get_cached_headers(state, fn: str, timestamp: float):
-    if headers_cache:
-        data = headers_cache.get(fn)
-        if data:
-            saved_timestamp = data[0]
-            if saved_timestamp < timestamp:
-                if state.verbose:
-                    print(
-                        f"{fn} saved headers ignored, {saved_timestamp} < {timestamp}"
-                    )
+def _freeze_var(value) -> tuple:
+    if isinstance(value, str):
+        return (value,)
+    if not value:
+        return ()
+    return tuple(value)
 
-                # file was modified
-                del headers_cache[fn]
-                return None
 
-            return data[1]
+def header_rule_key(state, target, hdrrule, hdrscan) -> tuple:
+    """Inputs that change the edges HdrRule produces for one source."""
+
+    def freeze(name):
+        return _freeze_var(state.vars.get(name, on_target=target))
+
+    return (
+        _freeze_var(hdrrule),
+        _freeze_var(hdrscan),
+        freeze("HDRGRIST"),
+        freeze("HDRSEARCH"),
+        freeze("HDRHOOK"),
+    )
+
+
+def lookup_header_cache(state, fn: str, timestamp: float):
+    """Return `(headers, rule_key, effects)` when the file is unchanged."""
+
+    if not headers_cache:
+        return None
+    data = headers_cache.get(fn)
+    if not data:
+        return None
+    saved_timestamp = data[0]
+    if saved_timestamp < timestamp:
+        if state.verbose:
+            print(f"{fn} saved headers ignored, {saved_timestamp} < {timestamp}")
+        del headers_cache[fn]
+        return None
+    return data[1], data[2], data[3]
+
+
+def replay_header_effects(state, effects) -> None:
+    """Replay Includes / Depends / on-target assigns / NoCare from a cache entry."""
+
+    from jamp.classes import Target
+    from jamp.executors import apply_target_assignment
+
+    for effect in effects:
+        kind = effect[0]
+        if kind == "inc" or kind == "dep":
+            _, targets, sources = effect
+            add = Target.add_includes if kind == "inc" else Target.add_depends
+            for target_name in targets:
+                add(Target.bind(state, target_name), state, sources)
+        elif kind == "on":
+            _, target_names, varname, assign_type, value = effect
+            if isinstance(target_names, str):
+                target_names = (target_names,)
+            for target_name in target_names:
+                apply_target_assignment(
+                    Target.bind(state, target_name).vars,
+                    varname,
+                    assign_type,
+                    value,
+                )
+        elif kind == "nocare":
+            Target.bind(state, effect[1]).nocare = True
+
+
+def _store_header_cache(fn, ts, headers, rule_key, effects) -> None:
+    if headers_cache is None:
+        return
+    headers_cache[fn] = (ts, list(headers), rule_key, effects)
 
 
 def target_find_headers(state, target, db: dict | None = None) -> bool:
@@ -110,6 +166,7 @@ def target_find_headers(state, target, db: dict | None = None) -> bool:
 
     lol = [[target.name]]
     headers = db.get(target.boundname) if db else None
+    cached = None
 
     ts = None
     if headers is None:
@@ -119,12 +176,17 @@ def target_find_headers(state, target, db: dict | None = None) -> bool:
             # Macro definitions can change independently of the source file.
             # Do not reuse source-only cache entries when HdrMacro is active.
             if not state.header_macros:
-                headers = get_cached_headers(state, target.boundname, ts)
+                cached = lookup_header_cache(state, target.boundname, ts)
+                if cached is not None:
+                    headers = cached[0]
 
     if headers is not None and state.header_macros:
         headers = [*headers, *scan_header_macro_includes(state, target.boundname)]
 
-    target.headers = headers or scan_headers(state, target.boundname, tuple(hdrscan))
+    if headers is None:
+        scanned = scan_headers(state, target.boundname, tuple(hdrscan))
+        headers = list(scanned) if scanned else []
+    target.headers = headers
 
     if state.debug_headers:
         if state.limit_target is not None:
@@ -133,20 +195,28 @@ def target_find_headers(state, target, db: dict | None = None) -> bool:
         else:
             print(target.name, target.headers)
 
+    rule_key = header_rule_key(state, target, hdrrule, hdrscan)
+    can_cache = ts is not None and not state.header_macros and headers_cache is not None
+
     if target.headers:
-        if (
-            ts is not None
-            and headers is None
-            and not state.header_macros
-            and headers_cache is not None
-        ):
-            headers_cache[target.boundname] = (ts, target.headers)
-
         lol.append(target.headers)
-
-        with target.overlay(state):
-            for rule_name in hdrrule:
-                exec_one_rule(state, rule_name, lol)
+        effects = cached[2] if cached is not None and cached[1] == rule_key else None
+        if effects is not None:
+            replay_header_effects(state, effects)
+        else:
+            record = []
+            prev = state.header_record
+            state.header_record = record
+            try:
+                with target.overlay(state):
+                    for rule_name in hdrrule:
+                        exec_one_rule(state, rule_name, lol)
+            finally:
+                state.header_record = prev
+            if can_cache:
+                _store_header_cache(target.boundname, ts, target.headers, rule_key, record)
+    elif can_cache and cached is None:
+        _store_header_cache(target.boundname, ts, [], rule_key, [])
 
     if before_incs != len(target.includes):
         change_pairs = []
