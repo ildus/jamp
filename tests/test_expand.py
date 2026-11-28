@@ -1,11 +1,11 @@
 from os import sep as S
-from pathlib import Path
+from pathlib import Path, PurePath
 
 from jamp.classes import State
 from jamp.executors import run
 from jamp.expand import MAGIC_COLON as MC
 from jamp.expand import var_edit_parse, var_expand, var_string
-from jamp.paths import Pathname
+from jamp.paths import Pathname, check_windows
 
 
 def test_nested():
@@ -171,6 +171,79 @@ def test_edits():
     assert edits.f.base == "bac"
     assert edits.f.suffix == "sad"
     assert edits.f.directory is None
+
+
+def test_posix_path_matches_purepath():
+    if check_windows():
+        return
+
+    samples = [
+        "file.c",
+        "dir/file.c",
+        "/dir/file.c",
+        "./file.c",
+        "../file.c",
+        "a/../b.c",
+        "a/./b.c",
+        "a//b.c",
+        ".c",
+        ".hidden",
+        "file.",
+        "file.c.",
+        "a.b.c",
+        "dir/",
+        "dir/.",
+        "/",
+        ".",
+        "..",
+        "foo/bar/baz.hpp",
+        "//foo",
+        "//foo/bar",
+        "///foo",
+        "foo/..",
+        "foo/../../bar",
+        "foo\\bar",
+        "foo bar.c",
+    ]
+    for sample in samples:
+        path = PurePath(sample)
+        got = Pathname()
+        got.parse(sample)
+        assert got.suffix == path.suffix
+        assert got.base == path.stem
+        assert got.directory == str(path.parent)
+        assert got.root is None
+
+    builds = [
+        (None, ".", "file", ".c"),
+        (None, "dir", "file", ".c"),
+        (None, "/dir", "file", ".c"),
+        ("..", ".", "file", ".c"),
+        ("/add/", "one/two", "file", ".c"),
+        (None, "", "file", ".c"),
+        (None, ".", "", ""),
+        (".", "dir", "file", ".c"),
+        (None, "one/two/three", "file", ".c"),
+        (None, ".", "", ".c"),
+        (None, ".", ".hidden", ""),
+        ("//root", "dir", "file", ".c"),
+    ]
+    for root, directory, base, suffix in builds:
+        got = Pathname()
+        got.root = root
+        got.directory = directory
+        got.base = base
+        got.suffix = suffix
+        fn = base + suffix if base else suffix
+        is_abs = PurePath(directory).is_absolute() if directory else False
+        if root or directory or fn:
+            if root and root != "." and not is_abs:
+                expect = str(PurePath(root, directory, fn))
+            else:
+                expect = str(PurePath(directory, fn))
+        else:
+            expect = ""
+        assert got.build() == expect
 
 
 def test_paths():

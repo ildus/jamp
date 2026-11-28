@@ -152,6 +152,28 @@ def test_header_rule_cache_replay():
         assert replayed == fresh
 
 
+def test_header_replay_retargets_shared_source():
+    """Two Jam targets for one file must both receive the cached includes."""
+
+    from jamp.classes import State
+    from jamp.headers import replay_header_effects
+
+    state = State()
+    effects = [
+        ["inc", ["<a>same.c"], ["same.h"]],
+        ["on", ["same.h"], "SEARCH", "=", ["."]],
+        ("nocare", "same.h"),
+    ]
+    replay_header_effects(state, effects, "<a>same.c", "<b>same.c")
+
+    copied = state.targets["<b>same.c"]
+    assert [inc.name for inc in copied.includes] == ["same.h"]
+    assert "<a>same.c" not in state.targets
+    header = state.targets["same.h"]
+    assert header.vars["SEARCH"] == ["."]
+    assert header.nocare
+
+
 def test_jam_compat():
     try:
         sp.check_output(["jam", "-v"])

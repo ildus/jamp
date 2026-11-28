@@ -84,6 +84,73 @@ class DirFlags:
         return f"{self.flags} {self.dev} {self.dir}"
 
 
+def _posix_parts(string: str) -> tuple[str, list[str]]:
+    """Split a posix path the way PurePosixPath does.
+
+    A leading `//` (but not `///`) is its own anchor. `.` and empty
+    components are dropped. `..` is kept.
+    """
+
+    if string.startswith("//") and not string.startswith("///"):
+        anchor = "//"
+        rest = string[2:]
+    elif string.startswith("/"):
+        anchor = "/"
+        rest = string[1:]
+    else:
+        anchor = ""
+        rest = string
+
+    parts = []
+    for bit in rest.split("/"):
+        if bit == "" or bit == ".":
+            continue
+        parts.append(bit)
+    return anchor, parts
+
+
+def _stem_suffix(name: str) -> tuple[str, str]:
+    if name == ".":
+        return "", ""
+    if name == "..":
+        return "..", ""
+    dot = name.rfind(".")
+    if dot <= 0:
+        return name, ""
+    return name[:dot], name[dot:]
+
+
+def _join_posix(*parts: str) -> str:
+    """Join path pieces the way PurePosixPath does."""
+
+    anchor = ""
+    segs: list[str] = []
+    saw = False
+    for part in parts:
+        if not part:
+            continue
+        saw = True
+        if part.startswith("//") and not part.startswith("///"):
+            anchor = "//"
+            rest = part[2:]
+            segs = []
+        elif part.startswith("/"):
+            anchor = "/"
+            rest = part[1:]
+            segs = []
+        else:
+            rest = part
+        for bit in rest.split("/"):
+            if bit == "" or bit == ".":
+                continue
+            segs.append(bit)
+    if not segs:
+        if anchor:
+            return anchor
+        return "." if saw else ""
+    return anchor + "/".join(segs)
+
+
 class Pathname:
     def __init__(self, is_vms=None):
         self.grist = None
@@ -100,6 +167,9 @@ class Pathname:
             self.is_vms = is_vms
         else:
             self.is_vms = check_vms()
+        # Posix file edits are on the hot path (`$(var:S=)`, `$(var:G=)`).
+        # PurePath spends most of that time in pathlib.
+        self._posix = not self.is_vms and not check_windows()
 
     def zero(self):
         self.grist = ""
@@ -140,12 +210,10 @@ class Pathname:
 
         if self.is_vms:
             self.parse_vms(string)
+        elif self._posix:
+            self._parse_posix(string)
         else:
-            path = PurePath(string)
-            self.suffix = path.suffix
-            self.base = path.stem
-            self.root = None
-            self.directory = str(path.parent)
+            self._parse_pure(string)
 
     def out_member(self):
         if self.member:
@@ -161,30 +229,66 @@ class Pathname:
 
         return ""
 
-    def build(self, binding=False):
-        if self.is_vms:
-            return self.build_vms(binding=binding)
+    def _parse_pure(self, string):
+        path = PurePath(string)
+        self.suffix = path.suffix
+        self.base = path.stem
+        self.root = None
+        self.directory = str(path.parent)
 
-        is_abs = PurePath(self.directory).is_absolute()
-        fn = ""
+    def _parse_posix(self, string):
+        anchor, parts = _posix_parts(string)
+        self.root = None
+        if not parts:
+            self.base = ""
+            self.suffix = ""
+            self.directory = anchor if anchor else "."
+            return
+
+        self.base, self.suffix = _stem_suffix(parts[-1])
+        if len(parts) == 1:
+            self.directory = anchor if anchor else "."
+        else:
+            self.directory = anchor + "/".join(parts[:-1])
+
+    def _filename(self):
         if self.base:
             fn = self.base + self.suffix
         else:
             fn = self.suffix
-
         if fn is None:
-            fn = ""
+            return ""
+        return fn
 
-        if self.root or self.directory or fn:
+    def _build_pure(self):
+        fn = self._filename()
+        directory = self.directory
+        is_abs = PurePath(directory).is_absolute() if directory else False
+        if self.root or directory or fn:
             if self.root and self.root != "." and not is_abs:
-                path = PurePath(self.root, self.directory, fn)
-            else:
-                path = PurePath(self.directory, fn)
-        else:
-            path = ""
+                return str(PurePath(self.root, directory, fn))
+            return str(PurePath(directory, fn))
+        return ""
 
-        res_path = self.out_grist() + str(path) + self.out_member()
-        return res_path
+    def _build_posix(self):
+        fn = self._filename()
+        directory = self.directory if isinstance(self.directory, str) else ""
+        is_abs = directory.startswith("/")
+        if self.root or directory or fn:
+            if self.root and self.root != "." and not is_abs:
+                return _join_posix(self.root, directory, fn)
+            return _join_posix(directory, fn)
+        return ""
+
+    def build(self, binding=False):
+        if self.is_vms:
+            return self.build_vms(binding=binding)
+
+        if self._posix:
+            path = self._build_posix()
+        else:
+            path = self._build_pure()
+        return self.out_grist() + path + self.out_member()
 
     def keep_only_parent(self):
         if not self.is_vms or (self.is_vms and self.base):

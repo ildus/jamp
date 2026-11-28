@@ -7,7 +7,7 @@ from functools import cache
 headers_cache = None
 headers_cache_loaded = None
 FN_CACHE = "jamp_saved_headers.cache"
-HEADERS_CACHE_VERSION = 5
+HEADERS_CACHE_VERSION = 6
 
 HEADER_MACRO_DEFINE_RE = re.compile(
     r'^[ \t]*#[ \t]*define[ \t]*([A-Za-z][A-Za-z0-9_]*)[ \t]*[<"]([^">]*)[">].*$'
@@ -97,7 +97,7 @@ def header_rule_key(state, target, hdrrule, hdrscan) -> tuple:
 
 
 def lookup_header_cache(state, fn: str, timestamp: float):
-    """Return `(headers, rule_key, effects)` when the file is unchanged."""
+    """Return `(headers, rule_key, effects, scanned_name)` when unchanged."""
 
     if not headers_cache:
         return None
@@ -110,10 +110,23 @@ def lookup_header_cache(state, fn: str, timestamp: float):
             print(f"{fn} saved headers ignored, {saved_timestamp} < {timestamp}")
         del headers_cache[fn]
         return None
-    return data[1], data[2], data[3]
+    return data[1], data[2], data[3], data[4]
 
 
-def replay_header_effects(state, effects) -> None:
+def _rename_scanned(name: str, scanned_name: str, current_name: str) -> str:
+    """Point edges recorded for the cached Jam target at the one being scanned.
+
+    The cache key is the file path. Two Jam targets can share that path
+    (a gristed library source and an ungristed one). Includes were recorded
+    against whichever name was scanned first.
+    """
+
+    if name == scanned_name:
+        return current_name
+    return name
+
+
+def replay_header_effects(state, effects, scanned_name: str, current_name: str) -> None:
     """Replay Includes / Depends / on-target assigns / NoCare from a cache entry."""
 
     from jamp.classes import Target
@@ -125,26 +138,29 @@ def replay_header_effects(state, effects) -> None:
             _, targets, sources = effect
             add = Target.add_includes if kind == "inc" else Target.add_depends
             for target_name in targets:
-                add(Target.bind(state, target_name), state, sources)
+                name = _rename_scanned(target_name, scanned_name, current_name)
+                add(Target.bind(state, name), state, sources)
         elif kind == "on":
             _, target_names, varname, assign_type, value = effect
             if isinstance(target_names, str):
                 target_names = (target_names,)
             for target_name in target_names:
+                name = _rename_scanned(target_name, scanned_name, current_name)
                 apply_target_assignment(
-                    Target.bind(state, target_name).vars,
+                    Target.bind(state, name).vars,
                     varname,
                     assign_type,
                     value,
                 )
         elif kind == "nocare":
-            Target.bind(state, effect[1]).nocare = True
+            name = _rename_scanned(effect[1], scanned_name, current_name)
+            Target.bind(state, name).nocare = True
 
 
-def _store_header_cache(fn, ts, headers, rule_key, effects) -> None:
+def _store_header_cache(fn, ts, headers, rule_key, effects, scanned_name: str) -> None:
     if headers_cache is None:
         return
-    headers_cache[fn] = (ts, list(headers), rule_key, effects)
+    headers_cache[fn] = (ts, list(headers), rule_key, effects, scanned_name)
 
 
 def target_find_headers(state, target, db: dict | None = None) -> bool:
@@ -202,7 +218,7 @@ def target_find_headers(state, target, db: dict | None = None) -> bool:
         lol.append(target.headers)
         effects = cached[2] if cached is not None and cached[1] == rule_key else None
         if effects is not None:
-            replay_header_effects(state, effects)
+            replay_header_effects(state, effects, cached[3], target.name)
         else:
             record = []
             prev = state.header_record
@@ -214,9 +230,11 @@ def target_find_headers(state, target, db: dict | None = None) -> bool:
             finally:
                 state.header_record = prev
             if can_cache:
-                _store_header_cache(target.boundname, ts, target.headers, rule_key, record)
+                _store_header_cache(
+                    target.boundname, ts, target.headers, rule_key, record, target.name
+                )
     elif can_cache and cached is None:
-        _store_header_cache(target.boundname, ts, [], rule_key, [])
+        _store_header_cache(target.boundname, ts, [], rule_key, [], target.name)
 
     if before_incs != len(target.includes):
         change_pairs = []
