@@ -11,6 +11,7 @@
 #
 
 import platform
+import sys
 from enum import Enum
 from functools import cache
 from pathlib import PurePath
@@ -109,15 +110,30 @@ def _posix_parts(string: str) -> tuple[str, list[str]]:
     return anchor, parts
 
 
+# pathlib 3.14 treats a trailing dot as a suffix (`file.` -> `file` + `.`).
+# 3.10–3.13 leave that dot in the stem (`file.` -> `file.` + ``).
+_TRAILING_DOT_IS_SUFFIX = sys.version_info >= (3, 14)
+
+
 def _stem_suffix(name: str) -> tuple[str, str]:
+    """Split a final path component the way pathlib's stem/suffix do.
+
+    A dot in the first position is not a suffix (`.hidden`, `.c`). `.`
+    itself has an empty stem. On 3.14+, the part before the last dot must
+    contain a non-dot character, so `...` and `..a` stay unsuffixed.
+    """
+
     if name == ".":
         return "", ""
-    if name == "..":
-        return "..", ""
     dot = name.rfind(".")
     if dot <= 0:
         return name, ""
-    return name[:dot], name[dot:]
+    if not _TRAILING_DOT_IS_SUFFIX and dot == len(name) - 1:
+        return name, ""
+    stem = name[:dot]
+    if _TRAILING_DOT_IS_SUFFIX and not stem.lstrip("."):
+        return name, ""
+    return stem, name[dot:]
 
 
 def _join_posix(*parts: str) -> str:
